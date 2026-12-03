@@ -1,43 +1,120 @@
-# SolidWorks RealView Graphics Registry Fix for Parallels (Cross-Version)
+# Parallels Desktop / SOLIDWORKS RealView - experimental registry workaround
+# Windows PowerShell 5.1. Default is read-only; use -Apply to write.
+[CmdletBinding()]
+param([switch]$Apply)
 
-$swKey = "HKCU:\Software\SolidWorks"
-$allowListPath = "$swKey\AllowList"
-$currentPath = "$allowListPath\Current"
+$ErrorActionPreference = 'Stop'
+$base = 'Software\SolidWorks\AllowList'
+$current = "HKCU:\$base\Current"
+$mask = 0x04000480
 
-# 1. Verify SolidWorks is present
-if (-not (Test-Path $swKey)) {
-    Write-Host "Error: SolidWorks registry key not found. Is SolidWorks installed on this Windows VM?" -ForegroundColor Red
-    exit
+$running = @(Get-Process -Name SLDWORKS -ErrorAction SilentlyContinue)
+if ($running.Count -gt 0) {
+    if ($Apply) {
+        throw "SOLIDWORKS is running (PID: $($running.Id -join ', ')). Save your work and close it before applying."
+    }
+    Write-Warning 'SOLIDWORKS is running. Read-only diagnostics will continue.'
 }
 
-# 2. Safely retrieve the dynamic Renderer and Vendor strings
+$gpus = @(Get-CimInstance Win32_VideoController)
+$gpus | Select-Object Name, DriverVersion, Status | Format-Table -AutoSize | Out-Host
+$gpu = @($gpus | Where-Object { $_.Name -match '\bParallels\b' -and $_.Status -eq 'OK' })
+# Mapping layers are informational only; Parallels uses its own graphics driver.
 try {
-    $renderer = (Get-ItemProperty -Path $currentPath -Name "renderer" -ErrorAction Stop).renderer
-    $vendor   = (Get-ItemProperty -Path $currentPath -Name "vendor" -ErrorAction Stop).vendor
+    $packs = @(Get-AppxPackage | Where-Object { $_.Name -match 'D3DMappingLayers' })
+    $packs | Select-Object Name, Version, Architecture | Format-Table -AutoSize | Out-Host
 } catch {
-    Write-Host "Error: Could not detect the 'renderer' or 'vendor' hardware strings." -ForegroundColor Red
-    Write-Host "Fix: Please open SolidWorks, create a new Part file, and then completely close SolidWorks. Run this script again." -ForegroundColor Yellow
-    exit
+    Write-Warning "Could not query D3D mapping layers: $_"
+}
+if (-not (Test-Path -LiteralPath $current)) {
+    throw 'No current SOLIDWORKS graphics record. Open a part in SOLIDWORKS and retry.'
+}
+$info = Get-ItemProperty -LiteralPath $current
+$renderer = [string]$info.Renderer
+$vendor = [string]$info.Vendor
+Write-Host "Renderer: $renderer"
+Write-Host "Vendor:   $vendor"
+Write-Host ('Current Workarounds: {0}' -f $info.Workarounds)
+
+# Fail closed on unrecognized or stale graphics identifiers when applying.
+# Keep the renderer and vendor dynamic because Parallels identifiers vary by Mac.
+$validNames = (-not [string]::IsNullOrWhiteSpace($renderer) -and
+    -not [string]::IsNullOrWhiteSpace($vendor) -and
+    $renderer -notmatch '[\\\x00]' -and $vendor -notmatch '[\\\x00]' -and
+    $vendor -notin @('Current', 'Gl2Shaders'))
+$parallelsRecord = ($renderer -match '\bParallels\b' -or $vendor -match '\bParallels\b')
+$softwareRenderer = ($renderer -match 'GDI Generic|Microsoft Basic Render|llvmpipe|SwiftShader|Software Rasterizer')
+$expected = ($gpu.Count -gt 0 -and $validNames -and $parallelsRecord -and -not $softwareRenderer)
+if (-not $expected) {
+    Write-Warning 'The detected graphics stack does not match the expected Parallels identifiers.'
+    if ($Apply) { throw 'No changes made. Review the detected graphics identifiers first.' }
+    Write-Host 'Diagnostics complete. No registry changes made.' -ForegroundColor Green
+    return
 }
 
-Write-Host "Detected Renderer: $renderer" -ForegroundColor Cyan
-Write-Host "Detected Vendor:   $vendor" -ForegroundColor Cyan
-
-# 3. Apply the Shader Workaround
-$shaderKeyPath = "$allowListPath\Gl2Shaders\Other\$renderer"
-if (-not (Test-Path $shaderKeyPath)) {
-    # Force creates the path even if Gl2Shaders\Other doesn't exist yet
-    New-Item -Path $shaderKeyPath -Force | Out-Null 
+$targets = @("$base\Gl2Shaders\Other\$renderer", "$base\$vendor")
+$root = [Microsoft.Win32.Registry]::CurrentUser
+$before = @()
+foreach ($target in $targets) {
+    $key = $root.OpenSubKey($target)
+    $exists = $null -ne $key
+    $hasValue = $false
+    $value = $null
+    $kind = $null
+    if ($exists) {
+        try {
+            $hasValue = $key.GetValueNames() -contains 'Workarounds'
+            if ($hasValue) {
+                $value = $key.GetValue('Workarounds', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                $kind = $key.GetValueKind('Workarounds')
+            }
+        } finally { $key.Dispose() }
+    }
+    $before += [pscustomobject]@{ Path=$target; KeyExisted=$exists; ValueExisted=$hasValue; Value=$value; Kind=$kind }
+    Write-Host "HKCU\$target"
+    Write-Host "  Previous: $value; Proposed: 0x04000480"
 }
-New-ItemProperty -Path $shaderKeyPath -Name "Workarounds" -PropertyType DWord -Value 0x04000480 -Force | Out-Null
-Write-Host "Applied Renderer Shader fix." -ForegroundColor Green
-
-# 4. Apply the Vendor Workaround
-$vendorKeyPath = "$allowListPath\$vendor"
-if (-not (Test-Path $vendorKeyPath)) {
-    New-Item -Path $vendorKeyPath -Force | Out-Null
+if (-not $Apply) {
+    Write-Host 'Diagnostics complete. No registry changes made.' -ForegroundColor Green
+    return
 }
-New-ItemProperty -Path $vendorKeyPath -Name "Workarounds" -PropertyType DWord -Value 0x04000480 -Force | Out-Null
-Write-Host "Applied Vendor fix." -ForegroundColor Green
 
-Write-Host "`nAll registry changes applied successfully! You can now launch SolidWorks and enable RealView Graphics." -ForegroundColor Green
+$backupDir = Join-Path $env:USERPROFILE 'RealView-Backups'
+New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+$backup = Join-Path $backupDir ('AllowList-{0}.reg' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+& reg.exe export "HKCU\$base" $backup /y
+if ($LASTEXITCODE -ne 0) { throw 'Registry export failed. No changes made.' }
+Write-Host "Backup: $backup"
+
+$attempted = @()
+try {
+    foreach ($entry in $before) {
+        $attempted += $entry
+        $key = $root.CreateSubKey($entry.Path)
+        try {
+            $key.SetValue('Workarounds', [int]$mask, [Microsoft.Win32.RegistryValueKind]::DWord)
+            if ($key.GetValue('Workarounds') -ne $mask -or $key.GetValueKind('Workarounds') -ne [Microsoft.Win32.RegistryValueKind]::DWord) {
+                throw "Verification failed for $($entry.Path)"
+            }
+        } finally { $key.Dispose() }
+        Write-Host "Patched: HKCU\$($entry.Path)" -ForegroundColor Green
+    }
+} catch {
+    $failure = $_
+    foreach ($entry in $attempted) {
+        try {
+            $key = $root.OpenSubKey($entry.Path, $true)
+            if ($null -ne $key) {
+                try {
+                    if ($entry.ValueExisted) { $key.SetValue('Workarounds', $entry.Value, $entry.Kind) }
+                    else { $key.DeleteValue('Workarounds', $false) }
+                    $empty = ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0)
+                } finally { $key.Dispose() }
+                if (-not $entry.KeyExisted -and $empty) { $root.DeleteSubKey($entry.Path, $false) }
+            }
+        } catch { Write-Warning "Automatic rollback failed for $($entry.Path): $_" }
+    }
+    throw $failure
+}
+Write-Host 'Registry writes verified. RealView rendering is not yet verified.' -ForegroundColor Green
+Write-Host 'Restart SOLIDWORKS, open a part, and test RealView.'
